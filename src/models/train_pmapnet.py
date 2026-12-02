@@ -10,7 +10,6 @@ import io
 import math
 import zipfile
 from contextlib import ExitStack
-from datetime import datetime, timezone
 from pathlib import Path
 
 import matplotlib
@@ -23,8 +22,13 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
 if __package__:
+    from .. import utils
     from .PMAPnet import PMAPNet
 else:
+    import sys
+
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    import utils
     from PMAPnet import PMAPNet
 
 
@@ -220,6 +224,7 @@ def save_loss_plot(history, modulation, path):
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--modulation", choices=("bpsk", "qpsk"), default="bpsk")
+    parser.add_argument("--num-rx", type=int, help="Receive antennas in the dataset (defaults to --num-tx).")
     parser.add_argument("--num-tx", type=int, default=4)
     parser.add_argument(
         "--hidden-layers", type=int, default=2, help="Depth used in Eq. (36)'s example."
@@ -240,6 +245,10 @@ def parse_args(argv=None):
     )
     parser.add_argument("--output-dir", type=Path, default=DEFAULT_OUTPUT_DIR)
     args = parser.parse_args(argv)
+    if args.num_rx is None:
+        args.num_rx = args.num_tx
+    if args.num_rx < 1:
+        parser.error("Receive antenna count must be positive.")
     if min(args.num_tx, args.train_samples, args.epochs, args.batch_size, args.hidden_layers) < 1:
         parser.error("Transmit streams, sample count, epochs, batch size, and depth must be positive.")
     if args.hidden_width_multiplier < 1:
@@ -280,8 +289,11 @@ def main(argv=None) -> Path:
         data_path, args.num_tx, constellation, args.train_samples, args.seed, device
     )
 
-    run_dir = args.output_dir / datetime.now(timezone.utc).strftime("pmapnet_%Y%m%d_%H%M%S_%f")
-    run_dir.mkdir(parents=True)
+    model_name = utils.pmapnet_naming(
+        args.num_rx, args.num_tx, args.modulation, args.hidden_layers, args.hidden_width_multiplier
+    )
+    run_dir = args.output_dir / utils.folder_naming(args.num_rx, args.num_tx, args.modulation)
+    run_dir.mkdir(parents=True, exist_ok=True)
     print(f"Using {device}. Saving to {run_dir}", flush=True)
 
     history = fit(model, features, targets, args, generator)
@@ -300,9 +312,9 @@ def main(argv=None) -> Path:
         },
         "training_mse_by_epoch": history,
     }
-    torch.save(checkpoint, run_dir / f"pmapnet_{args.modulation}.pt")
-    save_loss_plot(history, args.modulation, run_dir / "layer_loss.png")
-    print(f"Saved checkpoint and loss figure in {run_dir}", flush=True)
+    torch.save(checkpoint, run_dir / f"{model_name}.pt")
+    save_loss_plot(history, args.modulation, run_dir / f"{model_name}_loss.png")
+    print(f"Saved final model and loss figure in {run_dir}", flush=True)
     return run_dir
 
 
