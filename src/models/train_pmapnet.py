@@ -83,7 +83,7 @@ def load_layer_data(
     sample_count: int,
     seed: int,
     device: torch.device,
-) -> tuple[tuple[Tensor, ...], tuple[Tensor, ...]]:
+) -> tuple[tuple[Tensor, ...], tuple[Tensor, ...], np.ndarray]:
     """Read the same randomly selected records from every Partial MAP layer."""
     bits_per_symbol = len(constellation).bit_length() - 1
     constellation = constellation.to(device)
@@ -112,6 +112,7 @@ def load_layer_data(
             row_count, size=sample_count, replace=False
         )
         indices.sort()
+        channel_rows = []
         features_by_row = []
         targets_by_row = []
         for layer in range(num_tx):
@@ -154,6 +155,7 @@ def load_layer_data(
                 raise ValueError(f"{name} has a non-finite feature or LLR.")
 
             input_count = len(input_columns)
+            channel_rows.append(values[:, 2:input_count].copy())
             pairs = torch.from_numpy(values[:, :input_count]).reshape(
                 sample_count, remaining + 1, 2
             )
@@ -165,7 +167,45 @@ def load_layer_data(
             features_by_row.append(features)
             targets_by_row.append(targets)
 
-    return tuple(features_by_row), tuple(targets_by_row)
+    # All transmissions for a channel share its saved triangular R matrix.
+    _, channel_ids = np.unique(np.concatenate(channel_rows, axis=1), axis=0, return_inverse=True)
+    return tuple(features_by_row), tuple(targets_by_row), channel_ids.reshape(-1)
+
+
+def split_events(channel_ids, args, device):
+    rng = np.random.default_rng(args.seed)
+    n = len(channel_ids)
+    groups, group_index, counts = np.unique(channel_ids, return_inverse=True, return_counts=True)
+    channel_ids = group_index.reshape(-1)
+    if len(groups) < 2:
+        raise ValueError("Unseen-CSI testing requires at least two distinct saved R matrices. "
+                         "Select more vectors or generate data with additional channels.")
+    groups = rng.permutation(len(groups))
+    if len(groups) == 2:
+        # Reserve one whole channel for testing. The other must support both remaining splits.
+        candidates = [group for group in groups if n - counts[group] >= 2]
+        test_group = min(candidates, key=lambda group: abs(counts[group] - n * args.test_fraction))
+        test = np.flatnonzero(channel_ids == test_group)
+        remaining = rng.permutation(np.flatnonzero(channel_ids != test_group))
+        val_count = min(len(remaining) - 1, max(1, round(n * args.validation_fraction)))
+        val, train = np.split(remaining, [val_count])
+        parts = [train, val, test]
+        split_unit = "test by channel; training/validation by event"
+    else:
+        cumulative = counts[groups].cumsum()
+        # Choose the nearest whole-channel boundaries and keep each split nonempty.
+        test_end = int(np.abs(cumulative[:-2] - n * args.test_fraction).argmin()) + 1
+        validation_target = cumulative[test_end - 1] + n * args.validation_fraction
+        val_end = test_end + int(np.abs(cumulative[test_end:-1] - validation_target).argmin()) + 1
+        test_mask = np.isin(channel_ids, groups[:test_end])
+        val_mask = np.isin(channel_ids, groups[test_end:val_end])
+        parts = [np.flatnonzero(mask) for mask in (~(test_mask | val_mask), val_mask, test_mask)]
+        split_unit = "channel"
+
+    train, val, test = parts
+    if np.intersect1d(channel_ids[test], channel_ids[np.concatenate((train, val))]).size:
+        raise RuntimeError("Test CSI overlaps training or validation CSI.")
+    return tuple(torch.as_tensor(part, device=device) for part in parts), split_unit
 
 
 def batch_losses(model, features, targets, indices):
@@ -174,6 +214,15 @@ def batch_losses(model, features, targets, indices):
         mse_loss(prediction, target[indices])
         for prediction, target in zip(predictions, targets)
     ])
+
+
+@torch.inference_mode()
+def evaluate(model, features, targets, indices, batch_size):
+    model.eval()
+    totals = torch.zeros(len(targets), device=indices.device)
+    for batch in indices.split(batch_size):
+        totals.add_(batch_losses(model, features, targets, batch), alpha=len(batch))
+    return (totals / len(indices)).tolist()
 
 
 def fit(model, features, targets, train_indices, validation_indices, args, generator):
@@ -200,13 +249,7 @@ def fit(model, features, targets, train_indices, validation_indices, args, gener
             totals.add_(losses.detach(), alpha=len(indices))
 
         row_losses = (totals / sample_count).tolist()
-        model.eval()
-        with torch.no_grad():
-            validation_totals = torch.zeros_like(totals)
-            for indices in validation_indices.split(args.batch_size):
-                losses = batch_losses(model, features, targets, indices)
-                validation_totals.add_(losses, alpha=len(indices))
-        validation_losses = (validation_totals / len(validation_indices)).tolist()
+        validation_losses = evaluate(model, features, targets, validation_indices, args.batch_size)
         if not all(map(math.isfinite, row_losses + validation_losses)):
             raise RuntimeError(f"Non-finite loss at epoch {epoch}.")
         history.append(row_losses)
@@ -253,6 +296,8 @@ def parse_args(argv=None):
     parser.add_argument("--train-samples", type=int, default=20_000)
     parser.add_argument("--validation-fraction", type=float, default=0.2,
                         help="Fraction of selected vectors held out for validation.")
+    parser.add_argument("--test-fraction", type=float, default=0.1,
+                        help="Fraction of selected vectors reserved for final testing.")
     parser.add_argument("--epochs", type=int, default=100)
     parser.add_argument("--batch-size", type=int, default=100)
     parser.add_argument("--learning-rate", type=float, default=0.005)
@@ -270,8 +315,11 @@ def parse_args(argv=None):
         parser.error("Receive antenna count must be positive.")
     if min(args.num_tx, args.train_samples, args.epochs, args.batch_size, args.hidden_layers) < 1:
         parser.error("Transmit streams, sample count, epochs, batch size, and depth must be positive.")
-    if args.train_samples < 2 or not 0 < args.validation_fraction < 1:
-        parser.error("Select at least two vectors and a validation fraction strictly between 0 and 1.")
+    if args.train_samples < 3:
+        parser.error("Select at least three vectors for training, validation, and testing.")
+    if not (args.validation_fraction > 0 and args.test_fraction > 0
+            and args.validation_fraction + args.test_fraction < 1):
+        parser.error("Validation and test fractions must be positive and sum to less than one.")
     if args.hidden_width_multiplier < 1:
         parser.error("Hidden width multiplier must be positive.")
     if not math.isfinite(args.learning_rate) or args.learning_rate <= 0:
@@ -306,7 +354,7 @@ def main(argv=None) -> Path:
         f"Loading {args.train_samples:,} {args.modulation.upper()} vectors from {data_path}.",
         flush=True,
     )
-    features, targets = load_layer_data(
+    features, targets, channel_ids = load_layer_data(
         data_path, args.num_tx, constellation, args.train_samples, args.seed, device
     )
 
@@ -317,13 +365,18 @@ def main(argv=None) -> Path:
     run_dir.mkdir(parents=True, exist_ok=True)
     print(f"Using {device}. Saving to {run_dir}", flush=True)
 
-    order = torch.randperm(args.train_samples, device=device, generator=generator)
-    validation_count = min(args.train_samples - 1, max(1, round(args.train_samples * args.validation_fraction)))
-    validation_indices, train_indices = order[:validation_count], order[validation_count:]
-    print(f"Training on {len(train_indices):,} vectors, validating on {validation_count:,}.", flush=True)
+    (train_indices, validation_indices, test_indices), split_unit = split_events(channel_ids, args, device)
+    print(f"Split by {split_unit}: {len(train_indices):,} training, {len(validation_indices):,} validation, "
+          f"{len(test_indices):,} test vectors.", flush=True)
     history, validation_history = fit(
         model, features, targets, train_indices, validation_indices, args, generator
     )
+    test_losses = evaluate(model, features, targets, test_indices, args.batch_size)
+    if not all(map(math.isfinite, test_losses)):
+        raise RuntimeError("Non-finite final test loss.")
+    print("Final test loss: " + ", ".join(
+        f"QR row {row}: {loss:.5g}" for row, loss in enumerate(test_losses, 1)
+    ), flush=True)
     checkpoint = {
         "model_state_dict": model.cpu().state_dict(),
         "model_kwargs": model_kwargs,
@@ -332,7 +385,10 @@ def main(argv=None) -> Path:
         "settings": {
             "selected_samples": args.train_samples,
             "train_samples": len(train_indices),
-            "validation_samples": validation_count,
+            "validation_samples": len(validation_indices),
+            "test_samples": len(test_indices),
+            "test_fraction": args.test_fraction,
+            "split_unit": split_unit,
             "validation_fraction": args.validation_fraction,
             "batch_size": args.batch_size,
             "epochs": args.epochs,
@@ -343,6 +399,7 @@ def main(argv=None) -> Path:
         "training_mse_by_epoch": history,  # Compatibility with earlier model files.
         "training_loss_by_epoch": history,
         "validation_loss_by_epoch": validation_history,
+        "test_loss_by_row": test_losses,
     }
     torch.save(checkpoint, run_dir / f"{model_name}.pt")
     save_loss_plot(history, validation_history, args.modulation, run_dir / f"{model_name}_loss.png")
