@@ -168,26 +168,31 @@ def load_layer_data(
     return tuple(features_by_row), tuple(targets_by_row)
 
 
-def fit(model, features, targets, args, generator):
+def batch_losses(model, features, targets, indices):
+    predictions = model(tuple(field[indices] for field in features))
+    return torch.stack([
+        mse_loss(prediction, target[indices])
+        for prediction, target in zip(predictions, targets)
+    ])
+
+
+def fit(model, features, targets, train_indices, validation_indices, args, generator):
     """Fit the independent QR-row predictors on sample-weighted MSE."""
-    model.train()
     optimizer = torch.optim.Adam(model.parameters(), lr=args.learning_rate)
     # The paper's implementation section gives this exponential decay.
     scheduler = torch.optim.lr_scheduler.LambdaLR(
         optimizer, lr_lambda=lambda step: 0.97 ** (step / 500)
     )
     device = features[0].device
-    sample_count = len(features[0])
+    sample_count = len(train_indices)
     history = []
+    validation_history = []
     for epoch in range(1, args.epochs + 1):
+        model.train()
         totals = torch.zeros(args.num_tx, device=device)
         shuffled = torch.randperm(sample_count, device=device, generator=generator)
-        for indices in shuffled.split(args.batch_size):
-            predictions = model(tuple(field[indices] for field in features))
-            losses = torch.stack([
-                mse_loss(prediction, target[indices])
-                for prediction, target in zip(predictions, targets)
-            ])
+        for indices in train_indices[shuffled].split(args.batch_size):
+            losses = batch_losses(model, features, targets, indices)
             optimizer.zero_grad(set_to_none=True)
             losses.sum().backward()
             optimizer.step()
@@ -195,22 +200,34 @@ def fit(model, features, targets, args, generator):
             totals.add_(losses.detach(), alpha=len(indices))
 
         row_losses = (totals / sample_count).tolist()
-        if not all(map(math.isfinite, row_losses)):
-            raise RuntimeError(f"Non-finite training loss at epoch {epoch}.")
+        model.eval()
+        with torch.no_grad():
+            validation_totals = torch.zeros_like(totals)
+            for indices in validation_indices.split(args.batch_size):
+                losses = batch_losses(model, features, targets, indices)
+                validation_totals.add_(losses, alpha=len(indices))
+        validation_losses = (validation_totals / len(validation_indices)).tolist()
+        if not all(map(math.isfinite, row_losses + validation_losses)):
+            raise RuntimeError(f"Non-finite loss at epoch {epoch}.")
         history.append(row_losses)
-        summary = ", ".join(f"row {row} {loss:.5g}" for row, loss in enumerate(row_losses, 1))
-        print(f"Epoch {epoch:3}/{args.epochs}: {summary}", flush=True)
-    return history
-
-
-def save_loss_plot(history, modulation, path):
-    figure, axis = plt.subplots(figsize=(6.5, 4.4), layout="constrained")
-    for row, losses in enumerate(zip(*history), 1):
-        axis.plot(
-            range(1, len(losses) + 1), losses,
-            label=f"QR row {row}", marker="o" if len(losses) == 1 else None,
+        validation_history.append(validation_losses)
+        summary = ", ".join(
+            f"row {row} train loss {train:.5g} / validation loss {val:.5g}"
+            for row, (train, val) in enumerate(zip(row_losses, validation_losses), 1)
         )
-    axis.set(title=modulation.upper(), xlabel="Epoch", ylabel="Training MSE")
+        print(f"Epoch {epoch:3}/{args.epochs}: {summary}", flush=True)
+    return history, validation_history
+
+
+def save_loss_plot(history, validation_history, modulation, path):
+    figure, axis = plt.subplots(figsize=(6.5, 4.4), layout="constrained")
+    epochs = range(1, len(history) + 1)
+    marker = "o" if len(history) == 1 else None
+    for row, (train, val) in enumerate(zip(zip(*history), zip(*validation_history)), 1):
+        line, = axis.plot(epochs, train, label=f"QR row {row} train", marker=marker)
+        axis.plot(epochs, val, "--", color=line.get_color(), marker=marker,
+                  label=f"QR row {row} validation")
+    axis.set(title=modulation.upper(), xlabel="Epoch", ylabel="Loss")
     axis.xaxis.set_major_locator(plt.MaxNLocator(integer=True))
     axis.grid(alpha=0.25)
     handles, labels = axis.get_legend_handles_labels()
@@ -234,6 +251,8 @@ def parse_args(argv=None):
         help="Multiply the hidden widths from Table III by this integer.",
     )
     parser.add_argument("--train-samples", type=int, default=20_000)
+    parser.add_argument("--validation-fraction", type=float, default=0.2,
+                        help="Fraction of selected vectors held out for validation.")
     parser.add_argument("--epochs", type=int, default=100)
     parser.add_argument("--batch-size", type=int, default=100)
     parser.add_argument("--learning-rate", type=float, default=0.005)
@@ -251,6 +270,8 @@ def parse_args(argv=None):
         parser.error("Receive antenna count must be positive.")
     if min(args.num_tx, args.train_samples, args.epochs, args.batch_size, args.hidden_layers) < 1:
         parser.error("Transmit streams, sample count, epochs, batch size, and depth must be positive.")
+    if args.train_samples < 2 or not 0 < args.validation_fraction < 1:
+        parser.error("Select at least two vectors and a validation fraction strictly between 0 and 1.")
     if args.hidden_width_multiplier < 1:
         parser.error("Hidden width multiplier must be positive.")
     if not math.isfinite(args.learning_rate) or args.learning_rate <= 0:
@@ -282,7 +303,7 @@ def main(argv=None) -> Path:
     }
     model = PMAPNet(**model_kwargs).to(device)
     print(
-        f"Loading {args.train_samples:,} {args.modulation.upper()} training vectors from {data_path}.",
+        f"Loading {args.train_samples:,} {args.modulation.upper()} vectors from {data_path}.",
         flush=True,
     )
     features, targets = load_layer_data(
@@ -296,24 +317,35 @@ def main(argv=None) -> Path:
     run_dir.mkdir(parents=True, exist_ok=True)
     print(f"Using {device}. Saving to {run_dir}", flush=True)
 
-    history = fit(model, features, targets, args, generator)
+    order = torch.randperm(args.train_samples, device=device, generator=generator)
+    validation_count = min(args.train_samples - 1, max(1, round(args.train_samples * args.validation_fraction)))
+    validation_indices, train_indices = order[:validation_count], order[validation_count:]
+    print(f"Training on {len(train_indices):,} vectors, validating on {validation_count:,}.", flush=True)
+    history, validation_history = fit(
+        model, features, targets, train_indices, validation_indices, args, generator
+    )
     checkpoint = {
         "model_state_dict": model.cpu().state_dict(),
         "model_kwargs": model_kwargs,
         "constellation": constellation,
         "bit_labels": bit_labels,
         "settings": {
-            "train_samples": args.train_samples,
+            "selected_samples": args.train_samples,
+            "train_samples": len(train_indices),
+            "validation_samples": validation_count,
+            "validation_fraction": args.validation_fraction,
             "batch_size": args.batch_size,
             "epochs": args.epochs,
             "learning_rate": args.learning_rate,
             "seed": args.seed,
             "layer_data": str(data_path),
         },
-        "training_mse_by_epoch": history,
+        "training_mse_by_epoch": history,  # Compatibility with earlier model files.
+        "training_loss_by_epoch": history,
+        "validation_loss_by_epoch": validation_history,
     }
     torch.save(checkpoint, run_dir / f"{model_name}.pt")
-    save_loss_plot(history, args.modulation, run_dir / f"{model_name}_loss.png")
+    save_loss_plot(history, validation_history, args.modulation, run_dir / f"{model_name}_loss.png")
     print(f"Saved final model and loss figure in {run_dir}", flush=True)
     return run_dir
 
