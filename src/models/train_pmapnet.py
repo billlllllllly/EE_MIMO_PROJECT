@@ -236,6 +236,7 @@ def fit(model, features, targets, train_indices, validation_indices, args, gener
     sample_count = len(train_indices)
     history = []
     validation_history = []
+    epoch_weights = []
     for epoch in range(1, args.epochs + 1):
         model.train()
         totals = torch.zeros(args.num_tx, device=device)
@@ -254,28 +255,33 @@ def fit(model, features, targets, train_indices, validation_indices, args, gener
             raise RuntimeError(f"Non-finite loss at epoch {epoch}.")
         history.append(row_losses)
         validation_history.append(validation_losses)
+        # Keep weights in CPU memory so all test evaluation can wait until after fitting.
+        epoch_weights.append({name: value.to("cpu", copy=True)
+                              for name, value in model.state_dict().items()})
         summary = ", ".join(
             f"row {row} train loss {train:.5g} / validation loss {val:.5g}"
             for row, (train, val) in enumerate(zip(row_losses, validation_losses), 1)
         )
         print(f"Epoch {epoch:3}/{args.epochs}: {summary}", flush=True)
-    return history, validation_history
+    return history, validation_history, epoch_weights
 
 
-def save_loss_plot(history, validation_history, modulation, path):
+def save_loss_plot(history, validation_history, test_history, modulation, path):
     figure, axis = plt.subplots(figsize=(6.5, 4.4), layout="constrained")
     epochs = range(1, len(history) + 1)
     marker = "o" if len(history) == 1 else None
-    for row, (train, val) in enumerate(zip(zip(*history), zip(*validation_history)), 1):
+    for row, (train, val, test) in enumerate(zip(zip(*history), zip(*validation_history), zip(*test_history)), 1):
         line, = axis.plot(epochs, train, label=f"QR row {row} train", marker=marker)
         axis.plot(epochs, val, "--", color=line.get_color(), marker=marker,
                   label=f"QR row {row} validation")
+        axis.plot(epochs, test, ":", color=line.get_color(), marker=marker,
+                  label=f"QR row {row} test")
     axis.set(title=modulation.upper(), xlabel="Epoch", ylabel="Loss")
     axis.xaxis.set_major_locator(plt.MaxNLocator(integer=True))
     axis.grid(alpha=0.25)
     handles, labels = axis.get_legend_handles_labels()
     figure.legend(
-        handles, labels, loc="outside lower center", ncol=min(4, len(labels)), frameon=False
+        handles, labels, loc="outside lower center", ncol=3, frameon=False
     )
     figure.savefig(path, dpi=180)
     plt.close(figure)
@@ -368,12 +374,17 @@ def main(argv=None) -> Path:
     (train_indices, validation_indices, test_indices), split_unit = split_events(channel_ids, args, device)
     print(f"Split by {split_unit}: {len(train_indices):,} training, {len(validation_indices):,} validation, "
           f"{len(test_indices):,} test vectors.", flush=True)
-    history, validation_history = fit(
+    history, validation_history, epoch_weights = fit(
         model, features, targets, train_indices, validation_indices, args, generator
     )
-    test_losses = evaluate(model, features, targets, test_indices, args.batch_size)
-    if not all(map(math.isfinite, test_losses)):
-        raise RuntimeError("Non-finite final test loss.")
+    test_history = []
+    for epoch, weights in enumerate(epoch_weights, 1):
+        model.load_state_dict(weights)
+        losses = evaluate(model, features, targets, test_indices, args.batch_size)
+        if not all(map(math.isfinite, losses)):
+            raise RuntimeError(f"Non-finite test loss for epoch {epoch}.")
+        test_history.append(losses)
+    test_losses = test_history[-1]
     print("Final test loss: " + ", ".join(
         f"QR row {row}: {loss:.5g}" for row, loss in enumerate(test_losses, 1)
     ), flush=True)
@@ -399,10 +410,11 @@ def main(argv=None) -> Path:
         "training_mse_by_epoch": history,  # Compatibility with earlier model files.
         "training_loss_by_epoch": history,
         "validation_loss_by_epoch": validation_history,
+        "test_loss_by_epoch": test_history,
         "test_loss_by_row": test_losses,
     }
     torch.save(checkpoint, run_dir / f"{model_name}.pt")
-    save_loss_plot(history, validation_history, args.modulation, run_dir / f"{model_name}_loss.png")
+    save_loss_plot(history, validation_history, test_history, args.modulation, run_dir / f"{model_name}_loss.png")
     print(f"Saved final model and loss figure in {run_dir}", flush=True)
     return run_dir
 
