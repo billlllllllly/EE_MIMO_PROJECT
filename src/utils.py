@@ -24,6 +24,6 @@ def folder_naming(rx:int, tx:int, modulation:str) -> str:
     filename = f"{rx}_by_{tx}_{modulation}"
     return filename
 
-def pmapnet_naming(rx:int, tx:int, modulation:str, hiddnelayer_size:int, scaling:int) -> str:
-    filename = f"PMAPNET_{rx}_by_{tx}_{modulation}_h{hiddnelayer_size}_s{scaling}"
-    return filename
+def pmapnet_naming(rx: int, tx: int, modulation: str, hidden_multipliers: list[int]) -> str:
+    factors = "-".join(map(str, hidden_multipliers))
+    return f"PMAPNET_{rx}_by_{tx}_{modulation}_hm{factors}"

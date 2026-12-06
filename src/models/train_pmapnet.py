@@ -293,11 +293,9 @@ def parse_args(argv=None):
     parser.add_argument("--num-rx", type=int, help="Receive antennas in the dataset (defaults to --num-tx).")
     parser.add_argument("--num-tx", type=int, default=4)
     parser.add_argument(
-        "--hidden-layers", type=int, default=2, help="Depth used in Eq. (36)'s example."
-    )
-    parser.add_argument(
-        "--hidden-width-multiplier", type=int, default=1,
-        help="Multiply the hidden widths from Table III by this integer.",
+        "--hidden", dest="hidden_multipliers", type=int, nargs="+",
+        default=[4, 8, 8, 4], metavar="MULTIPLIER",
+        help="Multiply each QR row's input feature count by these factors to get its hidden widths.",
     )
     parser.add_argument("--train-samples", type=int, default=20_000)
     parser.add_argument("--validation-fraction", type=float, default=0.2,
@@ -319,15 +317,15 @@ def parse_args(argv=None):
         args.num_rx = args.num_tx
     if args.num_rx < 1:
         parser.error("Receive antenna count must be positive.")
-    if min(args.num_tx, args.train_samples, args.epochs, args.batch_size, args.hidden_layers) < 1:
-        parser.error("Transmit streams, sample count, epochs, batch size, and depth must be positive.")
+    if min(args.num_tx, args.train_samples, args.epochs, args.batch_size) < 1:
+        parser.error("Transmit streams, sample count, epochs, and batch size must be positive.")
     if args.train_samples < 3:
         parser.error("Select at least three vectors for training, validation, and testing.")
     if not (args.validation_fraction > 0 and args.test_fraction > 0
             and args.validation_fraction + args.test_fraction < 1):
         parser.error("Validation and test fractions must be positive and sum to less than one.")
-    if args.hidden_width_multiplier < 1:
-        parser.error("Hidden width multiplier must be positive.")
+    if min(args.hidden_multipliers) < 1:
+        parser.error("Hidden width multipliers must be positive.")
     if not math.isfinite(args.learning_rate) or args.learning_rate <= 0:
         parser.error("Learning rate must be finite and positive.")
     if not 0 <= args.seed < 2**64 - 1:
@@ -352,8 +350,7 @@ def main(argv=None) -> Path:
     model_kwargs = {
         "num_tx": args.num_tx,
         "modulation_order": len(constellation),
-        "hidden_layers": args.hidden_layers,
-        "hidden_width_multiplier": args.hidden_width_multiplier,
+        "hidden_multipliers": args.hidden_multipliers,
     }
     model = PMAPNet(**model_kwargs).to(device)
     print(
@@ -365,7 +362,7 @@ def main(argv=None) -> Path:
     )
 
     model_name = utils.pmapnet_naming(
-        args.num_rx, args.num_tx, args.modulation, args.hidden_layers, args.hidden_width_multiplier
+        args.num_rx, args.num_tx, args.modulation, args.hidden_multipliers
     )
     run_dir = args.output_dir / utils.folder_naming(args.num_rx, args.num_tx, args.modulation)
     run_dir.mkdir(parents=True, exist_ok=True)
