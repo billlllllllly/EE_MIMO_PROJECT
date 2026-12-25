@@ -1,11 +1,24 @@
-# NYCU ray tracing notebooks. Sionna RT also installs Mitsuba and Dr.Jit.
+# Matches the conda environment mimo_project_env (Python 3.12).
+# Sionna 2.x needs Python 3.11 or newer.
+# To recreate it on Windows (llvmdev provides the LLVM library Sionna RT needs on CPU):
+#   conda create -n mimo_project_env python=3.12 pip
+#   conda activate mimo_project_env
+#   conda install -c conda-forge llvmdev=22.1.8
+#   pip install -r requirements.txt
+
+# Sionna PHY (PyTorch based) and ray tracing. Sionna RT also installs Mitsuba and Dr.Jit.
+sionna==2.2.0
 sionna-rt==2.2.0
-matplotlib
-numpy
 
 # MIMO simulation and detector models.
-torch
+# Minimum versions only, so Colab can keep its own preinstalled GPU build of torch.
+torch>=2.9.1
+numpy>=2.2.6
+matplotlib>=3.10.8
 filelock
+
+# Running the notebooks.
+ipykernel
 
 # # NVIDIA NRX inference (src/models/NvidiaNRX.py).
 # onnxruntime
