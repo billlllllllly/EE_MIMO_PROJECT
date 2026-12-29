@@ -2,6 +2,7 @@
 
 from collections.abc import Sequence
 
+import torch
 from torch import Tensor
 from torch import nn
 
@@ -53,6 +54,17 @@ class PMAP_layer(nn.Module):
         return self.network(features)
 
 
+class NoiseScaling(nn.Module):
+    """Divide each sample's features by sqrt(N0).
+
+    Every feature is linear in z or R, so this equals dividing z and R by sqrt(N0).
+    The local LLRs then depend only on the scaled features.
+    """
+
+    def forward(self, features: Tensor, sqrt_n0: Tensor) -> Tensor:
+        return features / sqrt_n0.to(features).reshape(-1, 1)
+
+
 class PMAPNet(nn.Module):
     """One independently parameterized regressor per QR row.
 
@@ -60,6 +72,9 @@ class PMAPNet(nn.Module):
     (all streams) to the last (one stream). Outputs follow the same order.
     Each row has its own weights and applies the same hidden multipliers
     to its own input feature count.
+
+    With scale_by_noise, a first layer divides the features by sqrt(N0), given
+    as one value per sample or a single value for all samples.
     """
 
     def __init__(
@@ -71,6 +86,7 @@ class PMAPNet(nn.Module):
         hidden: Sequence[int] | None = None,
         hidden_layers: int | None = None,
         hidden_width_multiplier: int = 1,
+        scale_by_noise: bool = False,
     ) -> None:
         super().__init__()
         if num_tx < 1:
@@ -106,15 +122,70 @@ class PMAPNet(nn.Module):
                 for streams in remaining_streams
             ]
 
+        # Checkpoints from before this layer do not set scale_by_noise and stay unscaled.
+        self.noise_scaling = NoiseScaling() if scale_by_noise else None
         self.layer_networks = nn.ModuleList(
             PMAP_layer(streams, modulation_order, hidden=widths)
             for streams, widths in zip(remaining_streams, widths_by_row)
         )
 
-    def forward(self, features_by_row: Sequence[Tensor]) -> tuple[Tensor, ...]:
+    def forward(self, features_by_row: Sequence[Tensor], sqrt_n0: Tensor | None = None) -> tuple[Tensor, ...]:
         if len(features_by_row) != len(self.layer_networks):
             raise ValueError("Supply one feature tensor per QR row.")
+        if self.noise_scaling is not None:
+            if sqrt_n0 is None:
+                raise ValueError("This network needs sqrt(N0) to scale its inputs.")
+            features_by_row = [self.noise_scaling(features, sqrt_n0) for features in features_by_row]
         return tuple(
             network(features)
             for network, features in zip(self.layer_networks, features_by_row)
         )
+
+class PMAPNetDetector:
+    """Trained PMAP-Net with the same interface as the other detectors."""
+
+    def __init__(self, checkpoint_path):
+        checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
+        self.network = PMAPNet(**checkpoint["model_kwargs"])
+        self.network.load_state_dict(checkpoint["model_state_dict"])
+        self.network.eval()
+        self.trained_symbols = checkpoint["constellation"]
+        self.trained_bits = checkpoint["bit_labels"]
+        self.sqrt_n0 = None
+
+    def updatePossibleTXSymbols(self, symbols, bits):
+        # The checkpoint may order and label the same points differently.
+        distance = (self.trained_symbols[:, None] - symbols.cpu()).abs()
+        if distance.shape[0] != distance.shape[1] or distance.amin(dim=1).max() > 1e-4:
+            raise ValueError("The checkpoint was trained on a different constellation.")
+        self.output_bits = bits.cpu()[distance.argmin(dim=1)]
+
+    def updateCSI(self, csi):
+        self.Q, self.R = torch.linalg.qr(csi.to(torch.complex128))
+        self.network.to(csi.device)
+
+    def updateNoiseVar(self, noiseVar):
+        self.sqrt_n0 = torch.tensor(float(noiseVar)).sqrt()
+
+    def _features(self, z, row):
+        """Eq. (32): z_k and R * constellation, real parts then imaginary parts."""
+        products = (self.R[row, row:, None] * self.trained_symbols.to(z.device)).flatten()
+        values = torch.cat((z[:, row, None], products.expand(len(z), -1)), dim=1)
+        return torch.cat((values.real, values.imag), dim=1).float()
+
+    @torch.no_grad()
+    def detectSequence(self, received):
+        """Return hard bits with shape (N_tx, N_samples, B)."""
+        z = received.to(self.Q.dtype) @ self.Q.conj()
+        num_samples, num_tx = z.shape
+        bits_per_symbol = self.trained_bits.shape[1]
+
+        llrs = torch.zeros(num_samples, num_tx, bits_per_symbol, device=z.device)
+        local_llrs = self.network([self._features(z, row) for row in range(num_tx)], self.sqrt_n0)
+        for row, local in enumerate(local_llrs):
+            llrs[:, row:] += local.reshape(num_samples, num_tx - row, bits_per_symbol)
+
+        # Trained bit labels -> constellation index -> bit labels of this simulation.
+        detected = (llrs < 0).long().cpu()
+        index = (detected[:, :, None] == self.trained_bits).all(dim=-1).long().argmax(dim=-1)
+        return self.output_bits[index].transpose(0, 1).to(z.device)

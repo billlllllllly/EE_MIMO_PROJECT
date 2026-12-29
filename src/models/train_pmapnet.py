@@ -1,14 +1,16 @@
 """Train PMAP-Net on saved z, R, and local bit LLRs from Partial MAP.
 
-Run from the project root as python -m src.models.train_pmapnet. Mount
-Google Drive in the Colab notebook before running with the default output path.
+Run from the project root as python -m src.models.train_pmapnet. On a local
+computer, use train_pmapnet_local.ipynb or pass --output-dir. In Colab, mount
+Google Drive before running with the default output path.
 """
 
 import argparse
-import csv
 import io
 import math
+import re
 import zipfile
+from collections.abc import Sequence
 from contextlib import ExitStack
 from pathlib import Path
 
@@ -16,7 +18,7 @@ import matplotlib
 import numpy as np
 import torch
 from torch import Tensor
-from torch.nn.functional import mse_loss
+from torch.nn.functional import binary_cross_entropy_with_logits, mse_loss
 
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
@@ -35,15 +37,19 @@ else:
 DEFAULT_OUTPUT_DIR = Path("/content/drive/MyDrive/EE_MIMO_PROJECT/02_colab_output/")
 
 
-def constellation_for(modulation: str) -> tuple[Tensor, Tensor]:
+def constellation_for(modulation: str, mapping: str = "project") -> tuple[Tensor, Tensor]:
+    """Return the points and bit labels used by the simulation that logged the data.
+
+    "project" matches rayleigh.ipynb and "sionna" matches the Sionna mapper in
+    new_rayleigh.ipynb. The two assign different bits to the same points.
+    """
     if modulation == "bpsk":
-        points = [-1, 1]
-        labels = [[0], [1]]
+        points, scale = [-1, 1], 1 if mapping == "sionna" else math.sqrt(2)
+        labels = [[1], [0]] if mapping == "sionna" else [[0], [1]]
     else:
-        points = [-1 - 1j, -1 + 1j, 1 + 1j, 1 - 1j]
-        labels = [[0, 0], [1, 0], [1, 1], [0, 1]]
-    # Match the constellation and label order used in rayleigh.ipynb.
-    constellation = torch.tensor(points, dtype=torch.complex128) / math.sqrt(2)
+        points, scale = [-1 - 1j, -1 + 1j, 1 + 1j, 1 - 1j], math.sqrt(2)
+        labels = [[1, 1], [1, 0], [0, 0], [0, 1]] if mapping == "sionna" else [[0, 0], [1, 0], [1, 1], [0, 1]]
+    constellation = torch.tensor(points, dtype=torch.complex128) / scale
     bit_labels = torch.tensor(labels, dtype=torch.long)
     return constellation, bit_labels
 
@@ -76,100 +82,118 @@ def resolve_layer_data(path: Path, num_tx: int) -> Path:
     )
 
 
-def load_layer_data(
-    path: Path,
-    num_tx: int,
-    constellation: Tensor,
-    sample_count: int,
-    seed: int,
-    device: torch.device,
-) -> tuple[tuple[Tensor, ...], tuple[Tensor, ...], np.ndarray]:
-    """Read the same randomly selected records from every Partial MAP layer."""
-    bits_per_symbol = len(constellation).bit_length() - 1
-    constellation = constellation.to(device)
+def snr_from_path(path: Path) -> float | None:
+    """Read the SNR from a folder named like 5dB, or from the folder holding a CSV archive."""
+    folder = path.parent if path.suffix == ".zip" else path
+    match = re.fullmatch(r"(-?\d+(?:\.\d+)?)dB", folder.resolve().name, re.IGNORECASE)
+    return float(match[1]) if match else None
 
+
+def layer_columns(layer: int, num_tx: int, bits_per_symbol: int) -> tuple[list[str], list[str]]:
+    """Return the input and target column names of one Partial MAP layer CSV."""
+    inputs = [f"z{layer}_re", f"z{layer}_im"]
+    for tx in range(layer, num_tx):
+        inputs.extend([f"r{layer}{tx}_re", f"r{layer}{tx}_im"])
+    targets = [f"llr_tx{tx}_bit{bit}" for tx in range(layer, num_tx) for bit in range(bits_per_symbol)]
+    return inputs, targets
+
+
+def read_source(path: Path, num_tx: int, bits_per_symbol: int, sample_count: int, seed: int) -> list[np.ndarray]:
+    """Read the same randomly selected rows from every layer CSV of one data source."""
     with ExitStack() as stack:
         archive = None if path.is_dir() else stack.enter_context(zipfile.ZipFile(path))
 
         def open_layer(layer: int):
             name = f"layer_{layer}.csv"
             if archive is None:
-                return (path / name).open(encoding="utf-8", newline="")
+                return (path / name).open(encoding="utf-8")
             if name not in archive.namelist():
                 raise ValueError(f"{path} is missing {name} at the archive root.")
-            return io.TextIOWrapper(archive.open(name), encoding="utf-8", newline="")
+            return io.TextIOWrapper(archive.open(name), encoding="utf-8")
 
         with open_layer(0) as stream:
             next(stream, None)
             row_count = sum(1 for _ in stream)
         if row_count < sample_count:
             raise ValueError(
-                f"layer_0.csv contains {row_count:,} data rows. "
-                f"At least {sample_count:,} are required."
+                f"{path} contains {row_count:,} data rows. At least {sample_count:,} are required."
             )
 
-        indices = np.random.default_rng(seed).choice(
-            row_count, size=sample_count, replace=False
-        )
+        indices = np.random.default_rng(seed).choice(row_count, size=sample_count, replace=False)
         indices.sort()
-        channel_rows = []
-        features_by_row = []
-        targets_by_row = []
+        values_by_layer = []
         for layer in range(num_tx):
-            remaining = num_tx - layer
-            input_columns = [f"z{layer}_re", f"z{layer}_im"]
-            for tx in range(layer, num_tx):
-                input_columns.extend([f"r{layer}{tx}_re", f"r{layer}{tx}_im"])
-            target_columns = [
-                f"llr_tx{tx}_bit{bit}"
-                for tx in range(layer, num_tx)
-                for bit in range(bits_per_symbol)
-            ]
-            header = input_columns + target_columns
-            name = f"layer_{layer}.csv"
+            name = f"{path / f'layer_{layer}.csv'}"
+            inputs, targets = layer_columns(layer, num_tx, bits_per_symbol)
+            header = inputs + targets
             values = np.empty((sample_count, len(header)), dtype=np.float32)
 
-            selected = 0
-            seen = 0
+            selected = seen = 0
             with open_layer(layer) as stream:
-                reader = csv.reader(stream, strict=True)
-                if next(reader, None) != header:
+                if next(stream, "").strip().split(",") != header:
                     raise ValueError(f"{name} has an unexpected Partial MAP header.")
-                for seen, fields in enumerate(reader, start=1):
-                    if len(fields) != len(header):
-                        raise ValueError(f"{name} has an invalid data row {seen}.")
+                # Parse only the selected rows, since the files can hold millions.
+                for seen, line in enumerate(stream, start=1):
                     if selected < sample_count and seen - 1 == indices[selected]:
+                        fields = line.split(",")
+                        if len(fields) != len(header):
+                            raise ValueError(f"{name} has an invalid data row {seen}.")
                         try:
                             values[selected] = fields
                         except ValueError as exc:
-                            raise ValueError(
-                                f"{name} has a non-numeric value in data row {seen}."
-                            ) from exc
+                            raise ValueError(f"{name} has a non-numeric value in data row {seen}.") from exc
                         selected += 1
 
-            if seen != row_count or selected != sample_count:
+            if seen != row_count:
                 raise ValueError(
-                    f"{name} has {seen:,} data rows but layer_0.csv has {row_count:,}."
+                    f"{name} has {seen:,} data rows but layer_0.csv has {row_count:,}. "
+                    "Check that the simulation has finished writing it."
                 )
             if not np.isfinite(values).all():
                 raise ValueError(f"{name} has a non-finite feature or LLR.")
+            values_by_layer.append(values)
+    return values_by_layer
 
-            input_count = len(input_columns)
-            channel_rows.append(values[:, 2:input_count].copy())
-            pairs = torch.from_numpy(values[:, :input_count]).reshape(
-                sample_count, remaining + 1, 2
-            )
-            complex_inputs = torch.complex(pairs[..., 0], pairs[..., 1]).to(device)
-            features = pack_features(
-                complex_inputs[:, 0], complex_inputs[:, 1:], constellation
-            )
-            targets = torch.from_numpy(values[:, input_count:]).to(device)
-            features_by_row.append(features)
-            targets_by_row.append(targets)
 
-    # All transmissions for a channel share its saved triangular R matrix.
+def load_layer_data(
+    paths: Sequence[Path],
+    noise_vars: Sequence[float],
+    num_tx: int,
+    constellation: Tensor,
+    sample_count: int,
+    seed: int,
+    device: torch.device,
+) -> tuple[tuple[Tensor, ...], tuple[Tensor, ...], Tensor, np.ndarray]:
+    """Combine an equal share of sample_count rows from every data source.
+
+    z and R stay as logged. sqrt(N0) is returned per vector for the network's scaling layer.
+    """
+    bits_per_symbol = len(constellation).bit_length() - 1
+    constellation = constellation.to(device)
+
+    share, remainder = divmod(sample_count, len(paths))
+    sources, noise_stds = [], []
+    for i, path in enumerate(paths):
+        count = share + (i < remainder)
+        print(f"Loading {count:,} vectors from {path} (N0 = {noise_vars[i]:.4g})", flush=True)
+        sources.append(read_source(path, num_tx, bits_per_symbol, count, seed + i))
+        noise_stds.append(np.full(count, math.sqrt(noise_vars[i]), dtype=np.float32))
+    sqrt_n0 = torch.from_numpy(np.concatenate(noise_stds)).to(device)
+
+    channel_rows, features_by_row, targets_by_row = [], [], []
+    for layer, parts in enumerate(zip(*sources)):
+        values = np.concatenate(parts)
+        input_count = len(layer_columns(layer, num_tx, bits_per_symbol)[0])
+        channel_rows.append(values[:, 2:input_count])
+        pairs = torch.from_numpy(values[:, :input_count]).reshape(sample_count, -1, 2)
+        complex_inputs = torch.complex(pairs[..., 0], pairs[..., 1]).to(device)
+        features_by_row.append(pack_features(complex_inputs[:, 0], complex_inputs[:, 1:], constellation))
+        targets_by_row.append(torch.from_numpy(values[:, input_count:]).to(device))
+
+    # All transmissions for a channel share its saved triangular R matrix, including
+    # those logged at another SNR, so a channel never spans two splits.
     _, channel_ids = np.unique(np.concatenate(channel_rows, axis=1), axis=0, return_inverse=True)
-    return tuple(features_by_row), tuple(targets_by_row), channel_ids.reshape(-1)
+    return tuple(features_by_row), tuple(targets_by_row), sqrt_n0, channel_ids.reshape(-1)
 
 
 def split_events(channel_ids, args, device):
@@ -208,25 +232,35 @@ def split_events(channel_ids, args, device):
     return tuple(torch.as_tensor(part, device=device) for part in parts), split_unit
 
 
-def batch_losses(model, features, targets, indices):
-    predictions = model(tuple(field[indices] for field in features))
+def batch_losses(model, features, targets, sqrt_n0, indices, loss):
+    """Return each QR row's loss against the Partial MAP LLRs.
+
+    "bce" compares bit probabilities. LLRs are log(P(bit=0) / P(bit=1)), so
+    sigmoid(LLR) is P(bit=0). The loss applies the sigmoid to the predictions,
+    which remain LLRs. "mse" compares the LLRs themselves.
+    """
+    predictions = model(tuple(field[indices] for field in features), sqrt_n0[indices])
+    if loss == "mse":
+        return torch.stack([
+            mse_loss(prediction, target[indices]) for prediction, target in zip(predictions, targets)
+        ])
     return torch.stack([
-        mse_loss(prediction, target[indices])
+        binary_cross_entropy_with_logits(prediction, torch.sigmoid(target[indices]))
         for prediction, target in zip(predictions, targets)
     ])
 
 
 @torch.inference_mode()
-def evaluate(model, features, targets, indices, batch_size):
+def evaluate(model, features, targets, sqrt_n0, indices, batch_size, loss):
     model.eval()
     totals = torch.zeros(len(targets), device=indices.device)
     for batch in indices.split(batch_size):
-        totals.add_(batch_losses(model, features, targets, batch), alpha=len(batch))
+        totals.add_(batch_losses(model, features, targets, sqrt_n0, batch, loss), alpha=len(batch))
     return (totals / len(indices)).tolist()
 
 
-def fit(model, features, targets, train_indices, validation_indices, args, generator):
-    """Fit the independent QR-row predictors on sample-weighted MSE."""
+def fit(model, features, targets, sqrt_n0, train_indices, validation_indices, args, generator):
+    """Fit the independent QR-row predictors on the sample-weighted loss."""
     optimizer = torch.optim.Adam(model.parameters(), lr=args.learning_rate)
     # The paper's implementation section gives this exponential decay.
     scheduler = torch.optim.lr_scheduler.LambdaLR(
@@ -242,7 +276,7 @@ def fit(model, features, targets, train_indices, validation_indices, args, gener
         totals = torch.zeros(args.num_tx, device=device)
         shuffled = torch.randperm(sample_count, device=device, generator=generator)
         for indices in train_indices[shuffled].split(args.batch_size):
-            losses = batch_losses(model, features, targets, indices)
+            losses = batch_losses(model, features, targets, sqrt_n0, indices, args.loss)
             optimizer.zero_grad(set_to_none=True)
             losses.sum().backward()
             optimizer.step()
@@ -250,7 +284,7 @@ def fit(model, features, targets, train_indices, validation_indices, args, gener
             totals.add_(losses.detach(), alpha=len(indices))
 
         row_losses = (totals / sample_count).tolist()
-        validation_losses = evaluate(model, features, targets, validation_indices, args.batch_size)
+        validation_losses = evaluate(model, features, targets, sqrt_n0, validation_indices, args.batch_size, args.loss)
         if not all(map(math.isfinite, row_losses + validation_losses)):
             raise RuntimeError(f"Non-finite loss at epoch {epoch}.")
         history.append(row_losses)
@@ -266,7 +300,7 @@ def fit(model, features, targets, train_indices, validation_indices, args, gener
     return history, validation_history, epoch_weights
 
 
-def save_loss_plot(history, validation_history, test_history, modulation, path):
+def save_loss_plot(history, validation_history, test_history, modulation, loss, path):
     figure, axis = plt.subplots(figsize=(6.5, 4.4), layout="constrained")
     epochs = range(1, len(history) + 1)
     marker = "o" if len(history) == 1 else None
@@ -276,7 +310,7 @@ def save_loss_plot(history, validation_history, test_history, modulation, path):
                   label=f"QR row {row} validation")
         axis.plot(epochs, test, ":", color=line.get_color(), marker=marker,
                   label=f"QR row {row} test")
-    axis.set(title=modulation.upper(), xlabel="Epoch", ylabel="Loss")
+    axis.set(title=modulation.upper(), xlabel="Epoch", ylabel=f"{loss.upper()} loss")
     axis.xaxis.set_major_locator(plt.MaxNLocator(integer=True))
     axis.grid(alpha=0.25)
     handles, labels = axis.get_legend_handles_labels()
@@ -305,12 +339,19 @@ def parse_args(argv=None):
     parser.add_argument("--epochs", type=int, default=100)
     parser.add_argument("--batch-size", type=int, default=100)
     parser.add_argument("--learning-rate", type=float, default=0.005)
+    parser.add_argument("--loss", choices=("bce", "mse"), default="bce",
+                        help="bce compares bit probabilities and mse compares LLRs.")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--device", choices=("cpu", "cuda"), default=None)
     parser.add_argument(
-        "--layer-data", type=Path, required=True,
-        help="Directory with layer CSVs or a ZIP exported by the Rayleigh notebook.",
+        "--layer-data", type=Path, nargs="+", required=True, metavar="PATH",
+        help="One or more directories with layer CSVs, or ZIPs exported by the Rayleigh notebook. "
+             "--train-samples is divided equally among them.",
     )
+    parser.add_argument("--snr-db", type=float, nargs="+", metavar="DB",
+                        help="SNR of each data source, in the same order. Defaults to the folder names, such as 5dB.")
+    parser.add_argument("--mapping", choices=("project", "sionna"), default="project",
+                        help="Bit mapping of the simulation that logged the data.")
     parser.add_argument("--output-dir", type=Path, default=DEFAULT_OUTPUT_DIR)
     args = parser.parse_args(argv)
     if args.num_rx is None:
@@ -321,6 +362,16 @@ def parse_args(argv=None):
         parser.error("Transmit streams, sample count, epochs, and batch size must be positive.")
     if args.train_samples < 3:
         parser.error("Select at least three vectors for training, validation, and testing.")
+    if args.train_samples < len(args.layer_data):
+        parser.error("Select at least one vector per data source.")
+    if len({path.resolve() for path in args.layer_data}) != len(args.layer_data):
+        parser.error("Each data source can be listed only once.")
+    if args.snr_db is None:
+        args.snr_db = [snr_from_path(path) for path in args.layer_data]
+        if None in args.snr_db:
+            parser.error("Pass --snr-db, or name each data folder by its SNR, such as 5dB.")
+    if len(args.snr_db) != len(args.layer_data) or not all(map(math.isfinite, args.snr_db)):
+        parser.error("Provide one finite SNR per data source.")
     if not (args.validation_fraction > 0 and args.test_fraction > 0
             and args.validation_fraction + args.test_fraction < 1):
         parser.error("Validation and test fractions must be positive and sum to less than one.")
@@ -339,26 +390,24 @@ def parse_args(argv=None):
 
 def main(argv=None) -> Path:
     args = parse_args(argv)
-    data_path = resolve_layer_data(args.layer_data, args.num_tx)
+    data_paths = [resolve_layer_data(path, args.num_tx) for path in args.layer_data]
     device = torch.device(args.device or ("cuda" if torch.cuda.is_available() else "cpu"))
     if device.type == "cpu":
         torch.set_num_threads(min(torch.get_num_threads(), 4))
 
     torch.manual_seed(args.seed)
     generator = torch.Generator(device=device).manual_seed(args.seed + 1)
-    constellation, bit_labels = constellation_for(args.modulation)
+    constellation, bit_labels = constellation_for(args.modulation, args.mapping)
     model_kwargs = {
         "num_tx": args.num_tx,
         "modulation_order": len(constellation),
         "hidden_multipliers": args.hidden_multipliers,
+        "scale_by_noise": True,
     }
     model = PMAPNet(**model_kwargs).to(device)
-    print(
-        f"Loading {args.train_samples:,} {args.modulation.upper()} vectors from {data_path}.",
-        flush=True,
-    )
-    features, targets, channel_ids = load_layer_data(
-        data_path, args.num_tx, constellation, args.train_samples, args.seed, device
+    noise_vars = [10 ** (-snr_db / 10) for snr_db in args.snr_db]
+    features, targets, sqrt_n0, channel_ids = load_layer_data(
+        data_paths, noise_vars, args.num_tx, constellation, args.train_samples, args.seed, device
     )
 
     model_name = utils.pmapnet_naming(
@@ -372,12 +421,12 @@ def main(argv=None) -> Path:
     print(f"Split by {split_unit}: {len(train_indices):,} training, {len(validation_indices):,} validation, "
           f"{len(test_indices):,} test vectors.", flush=True)
     history, validation_history, epoch_weights = fit(
-        model, features, targets, train_indices, validation_indices, args, generator
+        model, features, targets, sqrt_n0, train_indices, validation_indices, args, generator
     )
     test_history = []
     for epoch, weights in enumerate(epoch_weights, 1):
         model.load_state_dict(weights)
-        losses = evaluate(model, features, targets, test_indices, args.batch_size)
+        losses = evaluate(model, features, targets, sqrt_n0, test_indices, args.batch_size, args.loss)
         if not all(map(math.isfinite, losses)):
             raise RuntimeError(f"Non-finite test loss for epoch {epoch}.")
         test_history.append(losses)
@@ -391,6 +440,7 @@ def main(argv=None) -> Path:
         "constellation": constellation,
         "bit_labels": bit_labels,
         "settings": {
+            "loss": args.loss,
             "selected_samples": args.train_samples,
             "train_samples": len(train_indices),
             "validation_samples": len(validation_indices),
@@ -402,16 +452,17 @@ def main(argv=None) -> Path:
             "epochs": args.epochs,
             "learning_rate": args.learning_rate,
             "seed": args.seed,
-            "layer_data": str(data_path),
+            "layer_data": ", ".join(map(str, data_paths)),
+            "mapping": args.mapping,
+            "snr_db": args.snr_db,
         },
-        "training_mse_by_epoch": history,  # Compatibility with earlier model files.
         "training_loss_by_epoch": history,
         "validation_loss_by_epoch": validation_history,
         "test_loss_by_epoch": test_history,
         "test_loss_by_row": test_losses,
     }
     torch.save(checkpoint, run_dir / f"{model_name}.pt")
-    save_loss_plot(history, validation_history, test_history, args.modulation, run_dir / f"{model_name}_loss.png")
+    save_loss_plot(history, validation_history, test_history, args.modulation, args.loss, run_dir / f"{model_name}_loss.png")
     print(f"Saved final model and loss figure in {run_dir}", flush=True)
     return run_dir
 

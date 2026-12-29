@@ -1,1 +1,6 @@
-reports\
+reports/
+__pycache__/
+data/
+reference/
+.vscode/
+src/test/
